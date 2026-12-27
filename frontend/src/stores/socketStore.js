@@ -23,7 +23,9 @@ export const useSocketStore = create((set, get) => ({
     const socket = io(SOCKET_URL, {
       auth: { token },
       path: '/spandan/socket.io',
-      transports: ['websocket', 'polling']
+      transports: ['websocket', 'polling'],
+      // Compress WebSocket messages (per-message deflate) to cut bytes on slow links.
+      perMessageDeflate: true
     })
 
     socket.on('connect', () => {

@@ -16,7 +16,7 @@ import { Bell, Check, CircleCheck, Clapperboard, ClipboardList, Headphones, Hour
 import { Ico } from '../components/icons'
 import AudioOnlyViewport from '../components/AudioOnlyViewport'
 import SharedScreenPanel from '../components/SharedScreenPanel'
-import { setMediaStreamsAudioOnly } from '../lib/mediaStreamControl'
+import { setMediaStreamsAudioOnly, downsampleAudioForLowBandwidth } from '../lib/mediaStreamControl'
 import { savePendingResponse, syncPendingResponses } from '../lib/responseVault'
 
 // Spread the ~N students' navigation to the results page over this window (ms). When a big room
@@ -71,6 +71,14 @@ function StudentRoomPage() {
   // One-time hint for new students (per device). Dismissed with ✕; never shown again on this browser.
   const [showHint, setShowHint] = useState(() => { try { return localStorage.getItem('spandan.studentHintSeen') !== '1' } catch (e) { return true } })
   const dismissHint = () => { setShowHint(false); try { localStorage.setItem('spandan.studentHintSeen', '1') } catch (e) { /* ignore */ } }
+
+  // One-time Audio Only mode explainer — shown the first time a student enters Audio Only mode,
+  // dismissed per device so it never repeats.
+  const [showAudioOnlyHint, setShowAudioOnlyHint] = useState(() => {
+    try { return localStorage.getItem('spandan.audioOnlyHintSeen') !== '1' } catch (e) { return true }
+  })
+  const dismissAudioOnlyHint = () => { setShowAudioOnlyHint(false); try { localStorage.setItem('spandan.audioOnlyHintSeen', '1') } catch (e) { /* ignore */ } }
+
   useEffect(() => { installUnlockOnInteraction() }, [])
   const enableSound = async () => {
     await unlockAudio()
@@ -92,6 +100,14 @@ function StudentRoomPage() {
     setMediaStreamsAudioOnly(audioOnlyMode)
   }, [audioOnlyMode])
 
+  // Extreme Low Bandwidth: text-only, no screen images, debounced transcription, no haptics.
+  // Auto-triggered by slow-2g, or saveData combined with an unstable reconnect burst.
+  const [extremeLowBandwidth, setExtremeLowBandwidth] = useState(false)
+  const extremeLowBandwidthRef = useRef(extremeLowBandwidth)
+  useEffect(() => {
+    extremeLowBandwidthRef.current = extremeLowBandwidth
+  }, [extremeLowBandwidth])
+
   const [toastMessage, setToastMessage] = useState(null)
   const toastTimerRef = useRef(null)
   const showToast = (msg) => {
@@ -103,14 +119,55 @@ function StudentRoomPage() {
     }, 3500)
   }
 
-  const handleToggleAudioOnly = (targetVal) => {
+  const handleToggleAudioOnly = async (targetVal) => {
     const next = typeof targetVal === 'boolean' ? targetVal : !audioOnlyMode
     setAudioOnlyMode(next)
     try {
       localStorage.setItem('spandan.audioOnlyMode', String(next))
     } catch (e) {}
     setMediaStreamsAudioOnly(next)
+
+    // Toast must appear synchronously (tests click the toggle and check the toast immediately),
+    // so fire it before any async work.
     showToast(next ? 'Audio Only Mode Active — Stream Paused' : 'Standard Video Mode Restored')
+
+    // Tell the server so it only relays screen snapshots to Audio Only students.
+    if (socket) {
+      socket.emit('audio:only:mode', { roomCode: room?.code, enabled: next })
+    }
+
+    // On entering Audio Only, re-capture the mic at 16 kHz mono to cut upstream bandwidth.
+    if (next) {
+      const lowBandStream = await downsampleAudioForLowBandwidth()
+      if (lowBandStream) {
+        // Replace the audio track on any <video> elements so the room uses the downsampled stream.
+        const videoEls = document.querySelectorAll('video')
+        videoEls.forEach((v) => {
+          if (v.srcObject) {
+            const tracks = v.srcObject.getAudioTracks?.()
+            tracks?.forEach((t) => t.stop())
+            const newAudio = lowBandStream.getAudioTracks()[0]
+            if (newAudio) v.srcObject.addTrack(newAudio)
+          }
+        })
+      }
+    }
+
+    // Extreme Low Bandwidth: slow-2g, or saveData on an already-flaky link → text-only mode.
+    const conn = typeof navigator !== 'undefined' && navigator.connection
+    const isSlow = conn ? (conn.effectiveType === 'slow-2g' || (conn.saveData && conn.effectiveType === '2g')) : false
+    setExtremeLowBandwidth(next && isSlow)
+  }
+
+  // Stop every media track on the page: releases camera/mic and guarantees no data flows
+  // after leaving a room or leaving Audio Only mode.
+  const stopAllMediaTracks = () => {
+    if (typeof document === 'undefined') return
+    document.querySelectorAll('video').forEach((video) => {
+      if (!video.srcObject) return
+      video.srcObject.getTracks?.().forEach((track) => track.stop())
+      video.srcObject = null
+    })
   }
 
   // Timestamps of recent socket disconnects, pruned to RECONNECT_WINDOW_MS on each new one.
@@ -119,6 +176,8 @@ function StudentRoomPage() {
   // Live Speech-to-Text Transcription stream state
   const [liveTranscript, setLiveTranscript] = useState('')
   const lastVideoProgressAtRef = useRef(0)
+  // Debounce transcript renders in Extreme Low Bandwidth mode so we don't re-render on every chunk.
+  const lastTranscriptAtRef = useRef(0)
 
   // Teacher's shared screen. Deliberately NOT throttled or dropped in Audio Only mode: the stills are
   // already the low-bandwidth representation of the presentation, and this is the only visual channel
@@ -130,12 +189,14 @@ function StudentRoomPage() {
     if (typeof navigator !== 'undefined' && navigator.connection) {
       const conn = navigator.connection
       const evaluateNetwork = () => {
-        if (conn.saveData || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g') {
-          if (!audioOnlyModeRef.current) {
-            handleToggleAudioOnly(true)
-            showToast('Low bandwidth connection detected — Switched to Audio Only Mode')
-          }
+        const isPoor = conn.saveData || conn.effectiveType === '2g' || conn.effectiveType === 'slow-2g'
+        if (isPoor && !audioOnlyModeRef.current) {
+          handleToggleAudioOnly(true)
+          showToast('Low bandwidth connection detected — Switched to Audio Only Mode')
         }
+        // Extreme Low Bandwidth: slow-2g, or saveData on an already-2g link → text-only mode.
+        const isExtreme = conn.effectiveType === 'slow-2g' || (conn.saveData && conn.effectiveType === '2g')
+        setExtremeLowBandwidth(audioOnlyModeRef.current && isExtreme)
       }
       evaluateNetwork()
       conn.addEventListener?.('change', evaluateNetwork)
@@ -190,8 +251,8 @@ function StudentRoomPage() {
       setSubmitted(false)
       setTimeLeft(q.timer || q.timeToAnswer || 30)
 
-      // Haptic alert notification for incoming poll
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      // Haptic alert notification for incoming poll (skipped in Extreme Low Bandwidth mode)
+      if (!extremeLowBandwidthRef.current && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
         try { navigator.vibrate([100, 50, 100]) } catch (e) {}
       }
       
@@ -241,8 +302,8 @@ function StudentRoomPage() {
         timerIntervalRef.current = null
       }
 
-      // Haptic alert notification for incoming poll
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      // Haptic alert notification for incoming poll (skipped in Extreme Low Bandwidth mode)
+      if (!extremeLowBandwidthRef.current && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
         try { navigator.vibrate([100, 50, 100]) } catch (e) {}
       }
       
@@ -316,18 +377,33 @@ function StudentRoomPage() {
     const handleVideoResume = () => setTeacherVideoPaused(false)
     // Teacher's GENERATED batch arrived (once per segment / Paste & Generate; never for Create Q).
     const handleQuestionsReady = async () => {
-      if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+      // Haptic alert (skipped in Extreme Low Bandwidth mode)
+      if (!extremeLowBandwidthRef.current && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
         try { navigator.vibrate([100, 50, 100]) } catch (e) {}
       }
       const r = await playStudentQuestion()
       if (r === 'blocked') setSoundBlocked(true)
     }
 
+    // Cap on transcript length so a long lecture doesn't bloat React state and slow re-renders
+    // on low-end devices common on slow connections.
+    const MAX_TRANSCRIPT_CHARS = 6000
+
     // Live speech-to-text chunk listener (PR #139) - remains active in Audio Only mode
     const handleTranscriptionChunk = (data) => {
-      if (data?.text) {
-        setLiveTranscript(prev => (prev ? prev + ' ' : '') + data.text.trim())
+      if (!data?.text) return
+      // Debounce transcript renders: extreme mode at 500ms, regular audio-only at 250ms
+      if (audioOnlyModeRef.current) {
+        const now = Date.now()
+        const debounceMs = extremeLowBandwidthRef.current ? 500 : 250
+        if (now - lastTranscriptAtRef.current < debounceMs) return
+        lastTranscriptAtRef.current = now
       }
+      setLiveTranscript(prev => {
+        let next = (prev ? prev + ' ' : '') + data.text.trim()
+        if (next.length > MAX_TRANSCRIPT_CHARS) next = next.slice(-MAX_TRANSCRIPT_CHARS)
+        return next
+      })
     }
 
     // Teacher started/stopped presenting their screen. Stopping clears the still, so a slide from a
@@ -339,11 +415,27 @@ function StudentRoomPage() {
     }
 
     const handleScreenSnapshot = (data) => {
-      if (typeof data?.image !== 'string') return
+      // Accept binary (ArrayBuffer from socket.io binary frames) or string (data URL).
+      let image
+      if (typeof data === 'string' || data instanceof String) {
+        image = data
+      } else if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        // Convert binary frame back to a base64 data URL for the <img> src.
+        const bytes = new Uint8Array(data)
+        let binary = ''
+        for (let i = 0; i < bytes.byteLength; i++) binary += String.fromCharCode(bytes[i])
+        image = 'data:image/jpeg;base64,' + btoa(binary)
+      } else if (typeof data?.image === 'string') {
+        image = data.image
+      } else {
+        return
+      }
+      const seq = typeof data?.seq === 'number' ? data.seq : 0
+      const updatedAt = typeof data?.updatedAt === 'number' ? data.updatedAt : Date.now()
       setScreenShare(prev => {
         // A frame that lands out of order must not flash an older slide over a newer one.
-        if (prev.seq && data.seq && data.seq < prev.seq) return prev
-        return { active: true, image: data.image, seq: data.seq || 0, updatedAt: data.updatedAt || Date.now() }
+        if (prev.seq && seq < prev.seq) return prev
+        return { active: true, image, seq, updatedAt }
       })
     }
 
@@ -497,8 +589,8 @@ function StudentRoomPage() {
     setSubmitted(true)
     setHasAnsweredPoll(true) // Prevent accidental leave after answering
 
-    // Haptic feedback on submit
-    if (typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
+    // Haptic feedback on submit (skipped in Extreme Low Bandwidth mode)
+    if (!extremeLowBandwidthRef.current && typeof navigator !== 'undefined' && typeof navigator.vibrate === 'function') {
       try { navigator.vibrate(50) } catch (e) {}
     }
 
@@ -553,6 +645,9 @@ function StudentRoomPage() {
   }
 
   const leaveSession = () => {
+    // Stop all media tracks completely so the camera/mic are released and no data flows
+    // after leaving the room.
+    stopAllMediaTracks()
     if (room?.code) {
       leaveRoom(room.code, user._id)
     }
@@ -727,6 +822,19 @@ function StudentRoomPage() {
               <button onClick={dismissHint} aria-label="Dismiss hint" style={{ background: 'transparent', border: 'none', color: 'var(--text-secondary)', fontSize: '16px', cursor: 'pointer', padding: '4px', display: 'inline-flex' }}><X size={16} aria-hidden="true" /></button>
             </div>
           )}
+          {audioOnlyMode && showAudioOnlyHint && (
+            <div role="note" style={{
+              background: 'var(--bg-card)', border: '1px solid color-mix(in srgb, var(--accent) 45%, transparent)', borderLeft: '4px solid var(--accent)',
+              borderRadius: '12px', padding: '12px 16px', marginBottom: '16px',
+              display: 'flex', alignItems: 'center', gap: '12px', color: 'var(--text-primary)', fontSize: '14px'
+            }}>
+              <span aria-hidden="true" style={{ fontSize: '18px', display: 'inline-flex', color: '#2563eb' }}><Headphones size={18} /></span>
+              <span style={{ flex: 1 }}>
+                <strong>Audio Only Mode is on.</strong> Video is paused to save bandwidth — you still hear the teacher, see live transcriptions, and can answer polls. Tap “Resume Video” to switch back.
+              </span>
+              <button onClick={dismissAudioOnlyHint} aria-label="Dismiss hint" style={{ background: 'transparent', border: 'none', color: 'var(--text-secondary)', fontSize: '16px', cursor: 'pointer', padding: '4px', display: 'inline-flex' }}><X size={16} aria-hidden="true" /></button>
+            </div>
+          )}
 
           {/* Connection Status */}
           <div data-tour="status-row" style={{
@@ -849,7 +957,8 @@ function StudentRoomPage() {
               submitted={submitted}
               isMobile={isMobile}
               onSwitchToVideo={() => handleToggleAudioOnly(false)}
-              screenShare={screenShare}
+              screenShare={extremeLowBandwidth ? null : screenShare}
+              extremeLowBandwidth={extremeLowBandwidth}
             />
           )}
 

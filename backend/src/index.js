@@ -77,6 +77,12 @@ const io = new Server(httpServer, {
     },
     methods: ['GET', 'POST'],
     credentials: true
+  },
+  // Compress WebSocket messages (per-message deflate). Transcription chunks, screen-snapshot
+  // metadata, and leaderboard JSON compress well and this cuts bytes on slow links.
+  perMessageDeflate: {
+    threshold: 1024, // only compress payloads over 1KB
+    concurrencyLimit: 10
   }
 })
 
@@ -492,6 +498,10 @@ const videoPaused = new Map() // roomCode -> true while the teacher's question p
 // rather than waiting up to a full tick for the next one. Cleared when the teacher stops presenting.
 const screenShare = new Map() // roomCode -> { active, image, seq, updatedAt }
 
+// Track which sockets are in Audio Only mode per room, so the bandwidth-heavy screen snapshots are
+// relayed ONLY to students who actually need them (video-mode students watch the YouTube player instead).
+const audioOnlyUsers = new Map() // roomCode -> Set<socketId>
+
 // Mark which question is CURRENTLY LIVE for a room. Set on every launch and NEVER cleared: the read
 // endpoints withhold the correct answer of `currentQuestion` from students while it is live, and it
 // stays the current one until the NEXT launch overwrites it (or the room ends). This is the only
@@ -627,10 +637,11 @@ io.on('connection', (socket) => {
       if (vp) socket.emit('video:progress', { time: vp.time, playing: vp.playing })
       // If the teacher's question popup is currently open, a late-joining student must start paused.
       if (videoPaused.get(roomCode)) socket.emit('video:pause')
-      // Teacher is mid-presentation: hand the joiner the current slide at once so they don't miss what
-      // is on screen while waiting for the next snapshot tick.
+      // Teacher is mid-presentation: hand the joiner the current slide at once — but ONLY if they are
+      // in Audio Only mode. Video-mode students get the YouTube player and don't need the still.
       const share = screenShare.get(roomCode)
-      if (share?.active) {
+      const isAudioOnlyJoiner = audioOnlyUsers.get(roomCode)?.has(socket.id)
+      if (share?.active && isAudioOnlyJoiner) {
         socket.emit('screen:share:state', { active: true })
         if (share.image) {
           socket.emit('screen:snapshot', { image: share.image, seq: share.seq, updatedAt: share.updatedAt })
@@ -764,20 +775,55 @@ io.on('connection', (socket) => {
     socket.to(data.roomCode).emit('screen:share:state', { active })
   })
 
-  // One compressed still of the teacher's shared screen, relayed to the room.
+  // One compressed still of the teacher's shared screen, relayed ONLY to Audio Only students.
+  // Video-mode students watch the YouTube player; they don't need the stills. Broadcasting a ~300KB
+  // JPEG to every room member on every 1.5s tick is the biggest avoidable bandwidth cost.
   socket.on('screen:snapshot', async (data) => {
     if (!(await verifyRoomOwner(socket, data?.roomCode))) return
-    const snapshot = normalizeSnapshot(data)
+
+    // Accept binary Buffer (from binary WebSocket frames) or a base64 data URL string.
+    let image
+    if (Buffer.isBuffer(data?.image)) {
+      image = 'data:image/jpeg;base64,' + data.image.toString('base64')
+    } else if (typeof data?.image === 'string') {
+      image = data.image
+    }
+    const snapshot = normalizeSnapshot({ ...data, image })
     if (!snapshot) return
     const payload = { ...snapshot, updatedAt: Date.now() }
     screenShare.set(data.roomCode, { active: true, ...payload })
-    socket.to(data.roomCode).emit('screen:snapshot', payload)
+
+    // Broadcast as a binary Buffer to save the ~33% base64 text overhead on every frame.
+    const targets = audioOnlyUsers.get(data.roomCode)
+    if (targets && targets.size > 0) {
+      const binaryImage = Buffer.from(payload.image.split(',')[1], 'base64')
+      const binaryPayload = { ...payload, image: binaryImage }
+      for (const sid of targets) {
+        io.to(sid).emit('screen:snapshot', binaryPayload)
+      }
+    }
+  })
+
+  // Student declares Audio Only mode on/off. Used to gate screen snapshot delivery so we never
+  // send stills to video-mode students, and to stop sending to a socket that left Audio Only mode.
+  socket.on('audio:only:mode', (data) => {
+    const { roomCode, enabled } = data || {}
+    if (!roomCode) return
+    let set = audioOnlyUsers.get(roomCode)
+    if (!set) { set = new Set(); audioOnlyUsers.set(roomCode, set) }
+    if (enabled) set.add(socket.id)
+    else set.delete(socket.id)
   })
 
   socket.on('disconnect', () => {
     if (socket.data?._expiryTimer) { clearTimeout(socket.data._expiryTimer); socket.data._expiryTimer = null }
     const userId = connectedUsers.get(socket.id)
     connectedUsers.delete(socket.id)
+    // Stop tracking this socket as Audio Only so we don't emit snapshots to a gone connection.
+    for (const [roomCode, set] of audioOnlyUsers.entries()) {
+      set.delete(socket.id)
+      if (set.size === 0) audioOnlyUsers.delete(roomCode)
+    }
     console.log('Client disconnected:', socket.id, userId ? `(user: ${userId})` : '')
   })
 })

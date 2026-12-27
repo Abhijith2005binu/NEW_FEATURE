@@ -830,8 +830,26 @@ function RoomDetailPage() {
     const image = captureFrameToJpeg(screenShareVideoRef.current, screenShareCanvasRef.current)
     if (!image) return // no decoded frame yet
     screenShareSeqRef.current += 1
-    socket.emit('screen:snapshot', { roomCode: room.code, image, seq: screenShareSeqRef.current })
+    // Send as a binary blob instead of a base64 data URL string: cuts ~33% base64 overhead off
+    // every ~1.5s screen snapshot frame broadcast to Audio Only students.
+    const blob = dataUrlToBlob(image)
+    socket.emit('screen:snapshot', { roomCode: room.code, image: blob, seq: screenShareSeqRef.current })
   }
+
+// Convert a data:image/jpeg;base64,... URL to a Blob for binary WebSocket transport.
+function dataUrlToBlob(dataUrl) {
+  const parts = dataUrl.split(',')
+  const base64 = parts[1]
+  const byteChars = atob(base64)
+  const byteArrays = []
+  for (let offset = 0; offset < byteChars.length; offset += 512) {
+    const slice = byteChars.slice(offset, offset + 512)
+    const byteNumbers = new Array(slice.length)
+    for (let i = 0; i < slice.length; i++) byteNumbers[i] = slice.charCodeAt(i)
+    byteArrays.push(new Uint8Array(byteNumbers))
+  }
+  return new Blob(byteArrays, { type: 'image/jpeg' })
+}
 
   const stopScreenShare = () => {
     // Guarded by the ref, not the state: the browser's own "Stop sharing" button fires the track's

@@ -1,5 +1,5 @@
-import React, { useRef, useEffect } from 'react'
-import { Headphones, Volume2, WifiOff, Radio, FileText, Check, CircleCheck, Clock, Zap, ArrowRight, ShieldCheck } from 'lucide-react'
+import React, { useRef, useEffect, useState } from 'react'
+import { Headphones, Volume2, WifiOff, Radio, FileText, Check, CircleCheck, Clock, Zap, ArrowRight, ShieldCheck, Monitor } from 'lucide-react'
 import { Ico } from './icons'
 import SharedScreenPanel from './SharedScreenPanel'
 
@@ -14,9 +14,26 @@ export default function AudioOnlyViewport({
   submitted = false,
   isMobile = false,
   onSwitchToVideo,
-  screenShare = null
+  screenShare = null,
+  extremeLowBandwidth = false
 }) {
   const transcriptScrollRef = useRef(null)
+  // Track whether we've ever received transcription, so we can show a fallback if the
+  // transcription service is down while audio is still live.
+  const [transcriptionActive, setTranscriptionActive] = useState(false)
+
+  // Estimated bandwidth savings: video ~1.5-3 Mbps vs audio-only ~64-128 Kbps plus
+  // occasional screen stills. Display a rough per-hour figure based on connection class.
+  const bandwidthSavingsText = (() => {
+    const conn = typeof navigator !== 'undefined' && navigator.connection
+    const et = conn?.effectiveType
+    const saveData = conn?.saveData
+    if (extremeLowBandwidth) return 'Text-only — ~1 MB/hour'
+    if (et === 'slow-2g' || et === '2g' || saveData) return '~45 MB/hour saved'
+    if (et === '3g') return '~30 MB/hour saved'
+    if (et === '4g') return '~20 MB/hour saved'
+    return '~15 MB/hour saved'
+  })()
 
   // Auto-scroll transcript container as new chunks arrive
   useEffect(() => {
@@ -24,6 +41,11 @@ export default function AudioOnlyViewport({
       transcriptScrollRef.current.scrollTop = transcriptScrollRef.current.scrollHeight
     }
   }, [liveTranscript])
+
+  // Mark transcription as active once the first chunk or initial transcript arrives.
+  useEffect(() => {
+    if (liveTranscript && !transcriptionActive) setTranscriptionActive(true)
+  }, [liveTranscript, transcriptionActive])
 
   return (
     <div
@@ -94,21 +116,45 @@ export default function AudioOnlyViewport({
           </div>
         </div>
 
-        <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
           <span
             style={{
               display: 'inline-flex',
               alignItems: 'center',
               gap: '6px',
               padding: '4px 10px',
-              background: 'var(--tint-info-bg, rgba(37, 99, 235, 0.1))',
-              color: 'var(--tint-info-fg, #2563eb)',
+              background: extremeLowBandwidth
+                ? 'var(--tint-warn-bg, rgba(245, 158, 11, 0.1))'
+                : 'var(--tint-info-bg, rgba(37, 99, 235, 0.1))',
+              color: extremeLowBandwidth
+                ? 'var(--tint-warn-fg, #b45309)'
+                : 'var(--tint-info-fg, #2563eb)',
               borderRadius: '999px',
               fontSize: '11px',
               fontWeight: '600'
             }}
           >
-            <Zap size={12} /> Low Bandwidth Saved
+            <Zap size={12} />
+            {extremeLowBandwidth ? 'Extreme Low Bandwidth — Text Only' : '~90% less data vs video'}
+          </span>
+
+          {/* Estimated bandwidth savings chip — real-time, based on connection class. */}
+          <span
+            style={{
+              display: 'inline-flex',
+              alignItems: 'center',
+              gap: '5px',
+              padding: '3px 9px',
+              background: 'var(--bg-secondary, rgba(0,0,0,0.02))',
+              color: 'var(--text-secondary)',
+              borderRadius: '999px',
+              fontSize: '10px',
+              fontWeight: '600',
+              border: '1px solid var(--border-color)'
+            }}
+          >
+            <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: '#10b981' }} />
+            {bandwidthSavingsText}
           </span>
           {onSwitchToVideo && (
             <button
@@ -135,14 +181,36 @@ export default function AudioOnlyViewport({
       </div>
 
       {/* Shared screen — the only visual channel that reaches an Audio Only student, since the video
-          player is hidden in this mode. Full width above the two columns so slide text stays legible. */}
-      {screenShare?.active && screenShare?.image && (
+          player is hidden in this mode. Full width above the two columns so slide text stays legible.
+          Skipped entirely in Extreme Low Bandwidth mode (text-only): even a ~300KB JPEG every 1.5s is
+          too much on a slow-2g link. */}
+      {!extremeLowBandwidth && screenShare?.active && screenShare?.image && (
         <div style={{ padding: isMobile ? '16px 16px 0' : '20px 20px 0' }}>
           <SharedScreenPanel
             image={screenShare.image}
             updatedAt={screenShare.updatedAt}
             isMobile={isMobile}
           />
+        </div>
+      )}
+
+      {/* Extreme Low Bandwidth text-only placeholder — tells the student the teacher is sharing even
+          though we don't send the still. */}
+      {extremeLowBandwidth && screenShare?.active && !screenShare?.image && (
+        <div
+          style={{
+            background: 'var(--bg-secondary, rgba(0,0,0,0.02))',
+            borderRadius: '12px',
+            border: '1px solid var(--border-color)',
+            padding: isMobile ? '16px' : '20px',
+            marginBottom: '16px',
+            textAlign: 'center'
+          }}
+        >
+          <Monitor size={24} style={{ color: 'var(--accent, #2563eb)', marginBottom: '8px' }} />
+          <p style={{ margin: 0, fontSize: '13px', color: 'var(--text-secondary)' }}>
+            Teacher is sharing their screen — images disabled in text-only mode to save bandwidth.
+          </p>
         </div>
       )}
 
@@ -233,7 +301,9 @@ export default function AudioOnlyViewport({
                   padding: '24px 12px'
                 }}
               >
-                Listening to audio... Transcriptions will stream here in real time as the lecture progresses.
+                {!transcriptionActive
+                  ? 'Transcription service may be unavailable — audio is still live. Check your connection or try again later.'
+                  : 'Listening to audio… Transcriptions will stream here in real time as the lecture progresses.'}
               </div>
             )}
           </div>
