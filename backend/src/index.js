@@ -16,6 +16,7 @@ import { canJoinRoom } from './services/roomJoinAuthz.js'
 import { computeRanked } from './services/leaderboardAgg.js'
 import { computeRankedIncremental, invalidateLeaderboardCache } from './services/leaderboardCache.js'
 import { buildStudentBoard } from './services/anonymizeLeaderboard.js'
+import { normalizeSnapshot, nextShareState } from './services/screenShareRelay.js'
 
 // Import routes
 import authRoutes from './routes/auth.js'
@@ -485,6 +486,12 @@ async function verifyRoomOwner(socket, roomCode) {
 const videoProgress = new Map() // roomCode -> { time }
 const videoPaused = new Map() // roomCode -> true while the teacher's question popup is open (students hold their video paused)
 
+// Screen share: the teacher broadcasts a low-rate compressed STILL of their shared screen instead of a
+// video stream, so students on Audio Only (where the video player is hidden) still follow the slides.
+// The last frame is cached per room so a late-joiner or a reload gets the current slide immediately
+// rather than waiting up to a full tick for the next one. Cleared when the teacher stops presenting.
+const screenShare = new Map() // roomCode -> { active, image, seq, updatedAt }
+
 // Mark which question is CURRENTLY LIVE for a room. Set on every launch and NEVER cleared: the read
 // endpoints withhold the correct answer of `currentQuestion` from students while it is live, and it
 // stays the current one until the NEXT launch overwrites it (or the room ends). This is the only
@@ -620,6 +627,15 @@ io.on('connection', (socket) => {
       if (vp) socket.emit('video:progress', { time: vp.time, playing: vp.playing })
       // If the teacher's question popup is currently open, a late-joining student must start paused.
       if (videoPaused.get(roomCode)) socket.emit('video:pause')
+      // Teacher is mid-presentation: hand the joiner the current slide at once so they don't miss what
+      // is on screen while waiting for the next snapshot tick.
+      const share = screenShare.get(roomCode)
+      if (share?.active) {
+        socket.emit('screen:share:state', { active: true })
+        if (share.image) {
+          socket.emit('screen:snapshot', { image: share.image, seq: share.seq, updatedAt: share.updatedAt })
+        }
+      }
     } catch (error) {
       console.error('Error in room:join:', error)
       socket.emit('room:error', { error: 'Failed to join room' })
@@ -737,6 +753,25 @@ io.on('connection', (socket) => {
       segmentIndex: data.segmentIndex,
       timestamp: Date.now()
     })
+  })
+
+  // Teacher started/stopped presenting their screen. Stopping also drops the cached still, so a
+  // student who joins afterwards never sees a slide from a presentation that is already over.
+  socket.on('screen:share:state', async (data) => {
+    if (!(await verifyRoomOwner(socket, data?.roomCode))) return
+    const active = !!data?.active
+    screenShare.set(data.roomCode, nextShareState(screenShare.get(data.roomCode), active))
+    socket.to(data.roomCode).emit('screen:share:state', { active })
+  })
+
+  // One compressed still of the teacher's shared screen, relayed to the room.
+  socket.on('screen:snapshot', async (data) => {
+    if (!(await verifyRoomOwner(socket, data?.roomCode))) return
+    const snapshot = normalizeSnapshot(data)
+    if (!snapshot) return
+    const payload = { ...snapshot, updatedAt: Date.now() }
+    screenShare.set(data.roomCode, { active: true, ...payload })
+    socket.to(data.roomCode).emit('screen:snapshot', payload)
   })
 
   socket.on('disconnect', () => {

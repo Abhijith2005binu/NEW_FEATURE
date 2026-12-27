@@ -15,6 +15,7 @@ import { installUnlockOnInteraction, playStudentQuestion, unlockAudio } from '..
 import { Bell, Check, CircleCheck, Clapperboard, ClipboardList, Headphones, Hourglass, Lightbulb, Mic, TriangleAlert, Trophy, WifiOff, X } from 'lucide-react'
 import { Ico } from '../components/icons'
 import AudioOnlyViewport from '../components/AudioOnlyViewport'
+import SharedScreenPanel from '../components/SharedScreenPanel'
 import { setMediaStreamsAudioOnly } from '../lib/mediaStreamControl'
 import { savePendingResponse, syncPendingResponses } from '../lib/responseVault'
 
@@ -118,6 +119,11 @@ function StudentRoomPage() {
   // Live Speech-to-Text Transcription stream state
   const [liveTranscript, setLiveTranscript] = useState('')
   const lastVideoProgressAtRef = useRef(0)
+
+  // Teacher's shared screen. Deliberately NOT throttled or dropped in Audio Only mode: the stills are
+  // already the low-bandwidth representation of the presentation, and this is the only visual channel
+  // an Audio Only student has (the video player is hidden there).
+  const [screenShare, setScreenShare] = useState({ active: false, image: null, seq: 0, updatedAt: null })
 
   // Auto-detect poor network conditions (e.g. 2g or saveData) and switch to Audio Only Mode
   useEffect(() => {
@@ -324,6 +330,23 @@ function StudentRoomPage() {
       }
     }
 
+    // Teacher started/stopped presenting their screen. Stopping clears the still, so a slide from a
+    // presentation that is already over doesn't linger on the student's page.
+    const handleScreenShareState = (data) => {
+      setScreenShare(prev => data?.active
+        ? { ...prev, active: true }
+        : { active: false, image: null, seq: 0, updatedAt: null })
+    }
+
+    const handleScreenSnapshot = (data) => {
+      if (typeof data?.image !== 'string') return
+      setScreenShare(prev => {
+        // A frame that lands out of order must not flash an older slide over a newer one.
+        if (prev.seq && data.seq && data.seq < prev.seq) return prev
+        return { active: true, image: data.image, seq: data.seq || 0, updatedAt: data.updatedAt || Date.now() }
+      })
+    }
+
     // Non-essential WebSocket listeners (throttled/dropped in Audio Only mode to save bandwidth)
     const handleNonEssentialEvent = () => {
       if (audioOnlyModeRef.current) return // Throttled / discarded in Audio Only mode
@@ -337,6 +360,8 @@ function StudentRoomPage() {
     socket.on('video:resume', handleVideoResume)
     socket.on('questions:ready', handleQuestionsReady)
     socket.on('transcription:chunk', handleTranscriptionChunk)
+    socket.on('screen:share:state', handleScreenShareState)
+    socket.on('screen:snapshot', handleScreenSnapshot)
     socket.on('cursor:move', handleNonEssentialEvent)
     socket.on('cursor:update', handleNonEssentialEvent)
     socket.on('canvas:draw', handleNonEssentialEvent)
@@ -364,6 +389,8 @@ function StudentRoomPage() {
       socket.off('video:resume', handleVideoResume)
       socket.off('questions:ready', handleQuestionsReady)
       socket.off('transcription:chunk', handleTranscriptionChunk)
+      socket.off('screen:share:state', handleScreenShareState)
+      socket.off('screen:snapshot', handleScreenSnapshot)
       socket.off('cursor:move', handleNonEssentialEvent)
       socket.off('cursor:update', handleNonEssentialEvent)
       socket.off('canvas:draw', handleNonEssentialEvent)
@@ -822,6 +849,18 @@ function StudentRoomPage() {
               submitted={submitted}
               isMobile={isMobile}
               onSwitchToVideo={() => handleToggleAudioOnly(false)}
+              screenShare={screenShare}
+            />
+          )}
+
+          {/* Teacher's shared screen. Shown in standard mode as well: the YouTube player only ever
+              carries the room's own video, so without this a presentation would be invisible to the
+              whole class — and a mic-mode room has no player at all. */}
+          {!audioOnlyMode && screenShare.active && screenShare.image && (
+            <SharedScreenPanel
+              image={screenShare.image}
+              updatedAt={screenShare.updatedAt}
+              isMobile={isMobile}
             />
           )}
 

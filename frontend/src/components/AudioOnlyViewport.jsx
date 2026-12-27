@@ -1,6 +1,7 @@
 import React, { useRef, useEffect } from 'react'
 import { Headphones, Volume2, WifiOff, Radio, FileText, Check, CircleCheck, Clock, Zap, ArrowRight, ShieldCheck } from 'lucide-react'
 import { Ico } from './icons'
+import SharedScreenPanel from './SharedScreenPanel'
 
 export default function AudioOnlyViewport({
   isLiveStream = false,
@@ -12,7 +13,8 @@ export default function AudioOnlyViewport({
   onSubmitAnswer,
   submitted = false,
   isMobile = false,
-  onSwitchToVideo
+  onSwitchToVideo,
+  screenShare = null
 }) {
   const transcriptScrollRef = useRef(null)
 
@@ -131,6 +133,18 @@ export default function AudioOnlyViewport({
           )}
         </div>
       </div>
+
+      {/* Shared screen — the only visual channel that reaches an Audio Only student, since the video
+          player is hidden in this mode. Full width above the two columns so slide text stays legible. */}
+      {screenShare?.active && screenShare?.image && (
+        <div style={{ padding: isMobile ? '16px 16px 0' : '20px 20px 0' }}>
+          <SharedScreenPanel
+            image={screenShare.image}
+            updatedAt={screenShare.updatedAt}
+            isMobile={isMobile}
+          />
+        </div>
+      )}
 
       {/* Main Body: 2 Columns on Desktop (Transcriptions & Dynamic Poll HUD) */}
       <div

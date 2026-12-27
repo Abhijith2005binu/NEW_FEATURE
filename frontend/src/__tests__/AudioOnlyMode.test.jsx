@@ -230,4 +230,90 @@ describe('Low-Bandwidth Audio Only Mode for Student Classroom View', () => {
 
     document.body.removeChild(mockVideoEl)
   })
+
+  // --- Shared-screen visibility (the presentation must reach every student, Audio Only included) ---
+
+  it('renders the teacher\'s shared screen INSIDE the Audio Only viewport, where the video player is hidden', async () => {
+    localStorage.setItem('spandan.audioOnlyMode', 'true')
+    mount()
+    await screen.findByRole('heading', { name: 'Physics 101' })
+    await act(async () => { fire('room:joined', { roomCode: 'ROOM99' }) })
+
+    expect(screen.queryByTestId('shared-screen-panel')).not.toBeInTheDocument()
+
+    await act(async () => {
+      fire('screen:share:state', { active: true })
+      fire('screen:snapshot', { image: 'data:image/jpeg;base64,/9j/slide1', seq: 1, updatedAt: Date.now() })
+    })
+
+    const viewport = screen.getByTestId('audio-only-viewport')
+    const image = within(viewport).getByTestId('shared-screen-image')
+    expect(image).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/slide1')
+    expect(within(viewport).getByTestId('shared-screen-panel')).toHaveTextContent(/Teacher's Screen|Teacher’s Screen/)
+    // Transcript keeps streaming alongside the slides — sharing must not displace it.
+    expect(within(viewport).getByTestId('live-transcript-stream')).toBeInTheDocument()
+  })
+
+  it('renders the shared screen in standard mode too, where no player carries a presentation', async () => {
+    mount()
+    await screen.findByRole('heading', { name: 'Physics 101' })
+    await act(async () => { fire('room:joined', { roomCode: 'ROOM99' }) })
+
+    await act(async () => {
+      fire('screen:share:state', { active: true })
+      fire('screen:snapshot', { image: 'data:image/jpeg;base64,/9j/slideA', seq: 1, updatedAt: Date.now() })
+    })
+
+    expect(screen.getByTestId('shared-screen-panel')).toBeInTheDocument()
+    expect(screen.getByTestId('shared-screen-image')).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/slideA')
+    expect(screen.queryByTestId('audio-only-viewport')).not.toBeInTheDocument()
+  })
+
+  it('survives the Audio Only <-> standard switch without dropping the shared screen', async () => {
+    mount()
+    await screen.findByRole('heading', { name: 'Physics 101' })
+    await act(async () => { fire('room:joined', { roomCode: 'ROOM99' }) })
+    await act(async () => {
+      fire('screen:share:state', { active: true })
+      fire('screen:snapshot', { image: 'data:image/jpeg;base64,/9j/persist', seq: 2, updatedAt: Date.now() })
+    })
+
+    fireEvent.click(screen.getByTestId('audio-only-toggle'))
+    expect(within(screen.getByTestId('audio-only-viewport')).getByTestId('shared-screen-image'))
+      .toHaveAttribute('src', 'data:image/jpeg;base64,/9j/persist')
+
+    fireEvent.click(screen.getByTestId('audio-only-toggle'))
+    expect(screen.getByTestId('shared-screen-image')).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/persist')
+  })
+
+  it('ignores an out-of-order frame and clears the panel when the teacher stops presenting', async () => {
+    mount()
+    await screen.findByRole('heading', { name: 'Physics 101' })
+    await act(async () => { fire('room:joined', { roomCode: 'ROOM99' }) })
+    await act(async () => {
+      fire('screen:share:state', { active: true })
+      fire('screen:snapshot', { image: 'data:image/jpeg;base64,/9j/newer', seq: 5, updatedAt: Date.now() })
+    })
+
+    // A delayed lower-seq frame must not flash the previous slide back over the current one.
+    await act(async () => { fire('screen:snapshot', { image: 'data:image/jpeg;base64,/9j/older', seq: 4, updatedAt: Date.now() }) })
+    expect(screen.getByTestId('shared-screen-image')).toHaveAttribute('src', 'data:image/jpeg;base64,/9j/newer')
+
+    await act(async () => { fire('screen:share:state', { active: false }) })
+    expect(screen.queryByTestId('shared-screen-panel')).not.toBeInTheDocument()
+  })
+
+  it('flags a stalled feed so a frozen slide is not mistaken for a live one', async () => {
+    mount()
+    await screen.findByRole('heading', { name: 'Physics 101' })
+    await act(async () => { fire('room:joined', { roomCode: 'ROOM99' }) })
+
+    await act(async () => {
+      fire('screen:share:state', { active: true })
+      fire('screen:snapshot', { image: 'data:image/jpeg;base64,/9j/old', seq: 1, updatedAt: Date.now() - 30000 })
+    })
+
+    expect(screen.getByTestId('shared-screen-panel')).toHaveTextContent(/STALLED/)
+    expect(screen.getByTestId('shared-screen-age')).toHaveTextContent(/30s ago/)
+  })
 })

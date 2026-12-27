@@ -68,10 +68,14 @@ const HTTP_PROVIDERS = {
 // Unified sender — dispatches to the provider selected by EMAIL_PROVIDER.
 async function sendEmail(mailOptions) {
   const provider = config.emailProvider
+  if (provider === 'console' || (!config.emailApiKey && config.nodeEnv !== 'production' && provider !== 'smtp')) {
+    console.log(`\n📧 [DEV EMAIL] To: ${mailOptions.to} | Subject: ${mailOptions.subject}`)
+    return true
+  }
   if (provider === 'smtp') return transporter.sendMail(mailOptions)
   const send = HTTP_PROVIDERS[provider]
   if (!send) {
-    throw new Error(`Unknown EMAIL_PROVIDER '${provider}' (valid: ${Object.keys(HTTP_PROVIDERS).join(', ')}, smtp)`)
+    throw new Error(`Unknown EMAIL_PROVIDER '${provider}' (valid: ${Object.keys(HTTP_PROVIDERS).join(', ')}, smtp, console)`)
   }
   return send({ to: mailOptions.to, subject: mailOptions.subject, html: mailOptions.html })
 }

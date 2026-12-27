@@ -18,11 +18,12 @@ import YouTubeVideo, { extractYouTubeId } from '../components/YouTubeVideo'
 import useIsMobile from '../hooks/useIsMobile'
 import { saveTranscript } from '../services/transcriptService'
 import { installUnlockOnInteraction } from '../lib/sounds'
+import { captureFrameToJpeg, SCREEN_SHARE_INTERVAL_MS } from '../lib/screenShareCapture'
 import useGeneratedBatchCues from '../hooks/useGeneratedBatchCues'
 import { transcribeAudio, getTranscriptionStatus, convertWebMToWav } from '../services/serverTranscriptionService'
 import { requestQuestionGeneration, fetchAllRoomQuestions } from '../services/questionService'
 import { API_URL } from '../config.js'
-import { ArrowLeft, Check, Clapperboard, Copy, FileText, Hourglass, LoaderCircle, Mic as MicIcon, PenLine, RefreshCw, Settings, Timer, Trophy, Users, X } from 'lucide-react'
+import { ArrowLeft, Check, Clapperboard, Copy, FileText, Hourglass, LoaderCircle, Mic as MicIcon, PenLine, RefreshCw, ScreenShare as ScreenShareIcon, Settings, Timer, Trophy, Users, X } from 'lucide-react'
 import { Ico } from '../components/icons'
 
 function RoomDetailPage() {
@@ -810,6 +811,81 @@ function RoomDetailPage() {
       startRecording()
     }
   }
+
+  // --- Screen share (presentation visibility for the class) ---
+  // Broadcasts low-rate compressed stills of the teacher's screen rather than a video stream, so the
+  // content stays affordable for students on Audio Only — where the video player is deliberately hidden.
+  const [screenShareActive, setScreenShareActive] = useState(false)
+  const [screenShareStatus, setScreenShareStatus] = useState('')
+  const screenShareActiveRef = useRef(false)
+  const screenShareStreamRef = useRef(null)
+  const screenShareVideoRef = useRef(null)
+  const screenShareCanvasRef = useRef(null)
+  const screenShareTimerRef = useRef(null)
+  const screenShareSeqRef = useRef(0)
+
+  const sendScreenSnapshot = () => {
+    if (!socket || !room?.code) return
+    if (!screenShareCanvasRef.current) screenShareCanvasRef.current = document.createElement('canvas')
+    const image = captureFrameToJpeg(screenShareVideoRef.current, screenShareCanvasRef.current)
+    if (!image) return // no decoded frame yet
+    screenShareSeqRef.current += 1
+    socket.emit('screen:snapshot', { roomCode: room.code, image, seq: screenShareSeqRef.current })
+  }
+
+  const stopScreenShare = () => {
+    // Guarded by the ref, not the state: the browser's own "Stop sharing" button fires the track's
+    // 'ended' event into a stale closure, and teardown must be idempotent either way.
+    if (!screenShareActiveRef.current) return
+    screenShareActiveRef.current = false
+    if (screenShareTimerRef.current) { clearInterval(screenShareTimerRef.current); screenShareTimerRef.current = null }
+    if (screenShareStreamRef.current) {
+      screenShareStreamRef.current.getTracks().forEach(t => t.stop())
+      screenShareStreamRef.current = null
+    }
+    if (screenShareVideoRef.current) screenShareVideoRef.current.srcObject = null
+    setScreenShareActive(false)
+    setScreenShareStatus('')
+    if (socket && room?.code) socket.emit('screen:share:state', { roomCode: room.code, active: false })
+  }
+
+  const startScreenShare = async () => {
+    if (isEnded || screenShareActiveRef.current) return
+    try {
+      // Separate capture from the transcription stream: beginVideoSession stops its video tracks
+      // because it only wants tab audio, so there is nothing to reuse here.
+      const display = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 5 }, audio: false })
+      const video = screenShareVideoRef.current
+      video.srcObject = display
+      await video.play()
+      screenShareStreamRef.current = display
+      display.getVideoTracks()[0]?.addEventListener('ended', stopScreenShare)
+      screenShareActiveRef.current = true
+      screenShareSeqRef.current = 0
+      setScreenShareActive(true)
+      setScreenShareStatus('')
+      if (socket && room?.code) socket.emit('screen:share:state', { roomCode: room.code, active: true })
+      sendScreenSnapshot() // first slide immediately; don't make the class wait a full tick
+      screenShareTimerRef.current = setInterval(sendScreenSnapshot, SCREEN_SHARE_INTERVAL_MS)
+    } catch (e) {
+      console.error('startScreenShare failed:', e)
+      setScreenShareStatus('Screen share cancelled')
+    }
+  }
+
+  // Ending the session must stop the capture, or the browser's sharing indicator stays lit and the
+  // interval keeps emitting into a room nobody is in.
+  useEffect(() => {
+    if (room?.endedAt) stopScreenShare()
+  }, [room?.endedAt])
+
+  // Unmount teardown: stop the tracks and the timer. No emit here — the socket may already be gone,
+  // and the server drops the cached still when the share state goes inactive.
+  useEffect(() => () => {
+    if (screenShareTimerRef.current) clearInterval(screenShareTimerRef.current)
+    if (screenShareStreamRef.current) screenShareStreamRef.current.getTracks().forEach(t => t.stop())
+    screenShareActiveRef.current = false
+  }, [])
 
   // --- Video Mode (Phase 2: teacher player + tab-audio capture into the existing pipeline) ---
   const isVideoMode = roomSettings.mode === 'video'
@@ -1738,6 +1814,52 @@ function RoomDetailPage() {
               )}
               </>
               )}
+
+              {/* Screen share — available in BOTH modes. Sends low-rate stills so students on Audio
+                  Only (video player hidden) still follow the slides or presentation. */}
+              <div style={{ width: '100%', marginTop: '12px' }}>
+                <button
+                  data-testid="screen-share-toggle"
+                  onClick={screenShareActive ? stopScreenShare : startScreenShare}
+                  disabled={isEnded}
+                  aria-pressed={screenShareActive}
+                  style={{
+                    width: '100%',
+                    padding: '11px 16px',
+                    background: isEnded
+                      ? '#9ca3af'
+                      : (screenShareActive ? 'linear-gradient(135deg, #dc2626, #ef4444)' : 'var(--accent-gradient)'),
+                    color: '#fff',
+                    border: 'none',
+                    borderRadius: 'var(--radius)',
+                    fontSize: '13px',
+                    fontWeight: 600,
+                    cursor: isEnded ? 'not-allowed' : 'pointer',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    gap: '8px'
+                  }}
+                >
+                  <Ico as={ScreenShareIcon} />
+                  {screenShareActive ? 'Stop Sharing Screen' : 'Share Screen with Class'}
+                </button>
+                {/* Capture source for the snapshot loop. Never shown — the teacher is already looking
+                    at their own screen; it exists only so drawImage() has a decoded frame to read. */}
+                <video
+                  ref={screenShareVideoRef}
+                  data-testid="screen-share-source"
+                  playsInline
+                  muted
+                  style={{ position: 'absolute', width: '1px', height: '1px', opacity: 0, pointerEvents: 'none' }}
+                />
+                <p style={{ margin: '8px 0 0', fontSize: '12px', color: 'var(--text-secondary)', textAlign: 'center' }}>
+                  {screenShareStatus
+                    || (screenShareActive
+                      ? 'Presenting to class — slides refresh every 1.5s, including for Audio Only students.'
+                      : 'Share your screen or presentation so the class can follow the slides.')}
+                </p>
+              </div>
 
               {/* Settings Labels Below Mic */}
               <div style={{
